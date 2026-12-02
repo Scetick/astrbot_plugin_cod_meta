@@ -50,9 +50,9 @@ class CodMetaPlugin(Star):
         "20": "https://www.meetyourmeta.com/wzguides/v1/apis/mwiii_gunsmith/weapon_list",
         "19": "https://www.meetyourmeta.com/wzguides/v1/apis/mwii_gunsmith/list?page=1&size=1000",
         "bf6": "https://www.meetyourmeta.com/wzguides/v1/apis/bf6/gunsmith/weapon_list",
-        "cod23": "https://www.meetyourmeta.com/wzguides/v1/apis/mw4/gunsmith/list?season=1&mode=MP&page=1&size=20&sort=rank",
-        "wz3": "https://www.meetyourmeta.com/wzguides/v1/apis/mw4/gunsmith/list?season=1&mode=WZ&page=1&size=20&sort=rank",
-        "dmz": "https://www.meetyourmeta.com/wzguides/v1/apis/mw4/gunsmith/list?season=1&mode=DMZ&page=1&size=20&sort=rank",
+        "cod23": "https://www.meetyourmeta.com/wzguides/v1/apis/mw4/gunsmith/list?mode=MP&page=1&size=20&sort=rank",
+        "wz3": "https://www.meetyourmeta.com/wzguides/v1/apis/mw4/gunsmith/list?mode=WZ&page=1&size=20&sort=rank",
+        "dmz": "https://www.meetyourmeta.com/wzguides/v1/apis/mw4/gunsmith/list?mode=DMZ&page=1&size=20&sort=rank",
     }
     UNSUPPORTED = {"三角洲", "delta"}
 
@@ -218,10 +218,40 @@ class CodMetaPlugin(Star):
             await self._save_user_gun_aliases_locked()
         return True
 
+    @classmethod
+    def _discover_api_url(cls, version: str, current_url: str, referer: str) -> str | None:
+        """从官网前端 HTML/JS 资源中自动探测最新的 API 路径和参数，或回退无 season 参数。"""
+        base_host = "https://www.meetyourmeta.com"
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/132.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/javascript,*/*;q=0.8",
+        }
+        try:
+            with urlopen(Request(referer, headers=headers), timeout=15) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+            scripts = re.findall(r'<script[^>]+src=["\']([^"\']+\.js[^"\']*)["\']', html)
+            for src in scripts[:5]:
+                js_url = src if src.startswith("http") else f"{base_host}/{src.lstrip('/')}"
+                with urlopen(Request(js_url, headers=headers), timeout=15) as js_resp:
+                    js_text = js_resp.read().decode("utf-8", errors="ignore")
+                if version in {"cod23", "wz3", "dmz"}:
+                    api_mode = {"cod23": "MP", "wz3": "WZ", "dmz": "DMZ"}[version]
+                    match = re.search(r"(/wzguides/v\d+/apis/mw4/gunsmith/list)", js_text)
+                    path = match.group(1) if match else "/wzguides/v1/apis/mw4/gunsmith/list"
+                    return f"{base_host}{path}?mode={api_mode}&page=1&size=20&sort=rank"
+        except Exception as exc:
+            logger.debug("Auto-discover API URL from frontend JS skipped: %s", exc)
+        stripped = re.sub(r"([?&])season=[^&]*&?", r"\1", current_url).rstrip("?&")
+        return stripped if stripped != current_url else None
+
     async def _fetch(self, version: str, mode: str = "MULTIPLAY") -> dict:
         # MW4 列表接口改用 rank 排序参数，避免读取旧接口格式留下的缓存。
         if version in {"cod23", "wz3", "dmz"}:
-            cache_key = f"{version}:api4"
+            cache_key = f"{version}:api5"
         else:
             cache_key = f"{version}:{mode if version == 'bf6' else ''}"
         safe_key = cache_key.replace(":", "_")
@@ -248,19 +278,19 @@ class CodMetaPlugin(Star):
                 url += f"?mode={mode}"
 
             if version in {"cod23", "wz3", "dmz"}:
-                api_mode = {"cod23": "MP", "wz3": "WZ", "dmz": "DMZ"}[version]
-                referer = (
-                    "https://meetyourmeta.com/mw4/loadouts"
-                    f"?season=1&mode={api_mode}"
-                )
+                referer = {
+                    "cod23": "https://www.meetyourmeta.com/mw4/loadouts",
+                    "wz3": "https://www.meetyourmeta.com/mw4/loadouts",
+                    "dmz": "https://www.meetyourmeta.com/mw4/loadouts?mode=WZ",
+                }[version]
             elif version == "bf6":
                 referer = "https://meetyourmeta.com/bf6/weapons"
             else:
                 referer = "https://meetyourmeta.com/"
 
-            def get_json() -> dict:
+            def get_json(target_url: str) -> dict:
                 request = Request(
-                    url,
+                    target_url,
                     headers={
                         "Accept": "application/json, text/plain, */*",
                         "Accept-Language": "zh-CN,zh;q=0.9",
@@ -269,20 +299,36 @@ class CodMetaPlugin(Star):
                             "AppleWebKit/537.36 (KHTML, like Gecko) "
                             "Chrome/132.0.0.0 Safari/537.36"
                         ),
-                        "Origin": "https://meetyourmeta.com",
+                        "Origin": "https://www.meetyourmeta.com",
                         "Referer": referer,
                     },
                 )
                 with urlopen(request, timeout=20) as response:
                     return json.loads(response.read().decode("utf-8"))
 
-            try:
-                result = await asyncio.to_thread(get_json)
-                if result.get("code") != "A00001" or not isinstance(result.get("data"), dict):
+            def validate_result(res: dict) -> dict:
+                if res.get("code") != "A00001" or not isinstance(res.get("data"), dict):
                     raise ValueError("站点 API 返回了无法识别的数据。")
-                payload = result["data"]
-                if version in {"19", "cod23", "wz3", "dmz"} and not isinstance(payload.get("list"), list):
-                    raise ValueError(f"{self.VERSION_NAMES[version]} API 响应中缺少 data.list。")
+                data_obj = res["data"]
+                if version in {"19", "cod23", "wz3", "dmz"}:
+                    if not isinstance(data_obj.get("list"), list) or not data_obj["list"]:
+                        raise ValueError(f"{self.VERSION_NAMES[version]} API 响应中缺少有效的 data.list。")
+                return data_obj
+
+            try:
+                try:
+                    result = await asyncio.to_thread(get_json, url)
+                    payload = validate_result(result)
+                except Exception as first_err:
+                    discovered_url = await asyncio.to_thread(
+                        self._discover_api_url, version, url, referer
+                    )
+                    if not discovered_url or discovered_url == url:
+                        raise first_err
+                    logger.info("Retrying %s with auto-discovered API URL: %s", version, discovered_url)
+                    result = await asyncio.to_thread(get_json, discovered_url)
+                    payload = validate_result(result)
+                    self.API_URLS[version] = discovered_url
                 fresh = {"fetched_at": time.time(), "data": payload}
                 self._cache_dir.mkdir(parents=True, exist_ok=True)
                 temp_path = cache_path.with_suffix(".tmp")
